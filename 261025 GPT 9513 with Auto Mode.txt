@@ -1,0 +1,1107 @@
+# gpt9513_gui_vfinal_final_short_protect_complete.py
+# Requirements: PyQt5, pyserial
+# Save and run: python gpt9513_gui_vfinal_final_short_protect_complete.py
+
+import sys, os, time, platform, csv, re, subprocess
+from datetime import datetime
+from typing import List, Tuple
+import serial, serial.tools.list_ports
+
+from PyQt5.QtWidgets import (
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QMessageBox, QLineEdit, QTableWidget, QTableWidgetItem, QComboBox,
+    QListWidget, QHeaderView, QGridLayout, QGroupBox, QFileDialog, QProgressBar,
+    QRadioButton, QButtonGroup, QInputDialog
+)
+from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QColor
+
+# Default CSV in user's Documents folder
+DEFAULT_CSV_NAME = "results_gpt9513.csv"
+DOCUMENTS_DIR = os.path.join(os.path.expanduser("~"), "Documents")
+if not os.path.isdir(DOCUMENTS_DIR):
+    DOCUMENTS_DIR = os.path.abspath(".")
+CSV_FILE = os.path.join(DOCUMENTS_DIR, DEFAULT_CSV_NAME)
+
+NUM_CH = 8   # change to 4 if hardware only has 4 channels
+MAX_TEST_TIME = 9999  # seconds
+
+# voltage bounds per mode
+# Note: IR bound changed to max 50V per user's request
+V_BOUNDS = {
+    "ACW": (50, 5000),
+    "DCW": (50, 6000),
+    "IR":  (50, 1000),
+}
+
+# judgement mapping
+JUDG_CODES = {
+    116: "PASS",
+    113: "FAIL",
+    115: "TESTING",
+    124: "V LOW / SHORT",
+    112: "STOP",
+    120: "GR CONT.",
+    121: "GFCI",
+    122: "POWER GND",
+    123: "V OVER",
+}
+
+# ---------------- Utilities ----------------
+def win_extended_port_name(port_name: str) -> str:
+    if platform.system().lower() == "windows" and port_name.upper().startswith("COM"):
+        try:
+            n = int(port_name[3:])
+            if n > 9:
+                return r"\\.\{}".format(port_name)
+        except Exception:
+            pass
+    return port_name
+
+def parse_voltage_input(text: str) -> float:
+    txt = str(text).strip().lower()
+    if txt == "":
+        raise ValueError("Empty voltage")
+    multiplier = 1.0
+    if txt.endswith("kv"):
+        multiplier = 1000.0; txt = txt[:-2]
+    elif txt.endswith("k"):
+        multiplier = 1000.0; txt = txt[:-1]
+    elif txt.endswith("v"):
+        txt = txt[:-1]
+    return float(txt) * multiplier
+
+def parse_current_input(text: str) -> float:
+    if text is None: raise ValueError("Empty current")
+    s = str(text).strip().lower().replace(" ", "")
+    if s == "": raise ValueError("Empty current")
+    try:
+        return float(s)
+    except Exception:
+        pass
+    m = re.match(r'^([+-]?[0-9]*\.?[0-9]+)([munkµa]+)$', s)
+    if not m:
+        m2 = re.match(r'^([+-]?[0-9]*\.?[0-9]+)([a-zµ]+)$', s)
+        if m2:
+            val = float(m2.group(1)); suf = m2.group(2)
+        else:
+            raise ValueError(f"Cannot parse current: '{text}'")
+    else:
+        val = float(m.group(1)); suf = m.group(2)
+    suf = suf.replace("µ", "u")
+    if suf in ("a", ""):
+        return val
+    if suf in ("ma", "m"):
+        return val * 1e-3
+    if suf in ("ua", "u"):
+        return val * 1e-6
+    if suf in ("na", "n"):
+        return val * 1e-9
+    raise ValueError(f"Unknown current suffix: '{suf}'")
+
+def parse_resistance_input(text: str) -> float:
+    if text is None: raise ValueError("Empty resistance")
+    s = str(text).strip().lower().replace(" ", "")
+    if s == "": raise ValueError("Empty resistance")
+    try:
+        return float(s)
+    except:
+        pass
+    m = re.match(r'^([+-]?[0-9]*\.?[0-9]+)([kmg]?)$', s)
+    if not m:
+        raise ValueError(f"Cannot parse resistance: '{text}'")
+    val = float(m.group(1)); suf = m.group(2)
+    mult = 1.0
+    if suf == "k": mult = 1e3
+    elif suf == "m": mult = 1e6
+    elif suf == "g": mult = 1e9
+    return val * mult
+
+def eng_resistance(ohms: float) -> str:
+    if ohms != ohms or ohms == float('inf'): return "NaN"
+    sign = "-" if ohms < 0 else ""
+    a = abs(ohms)
+    if a > 50e9: return f"{sign}>= 50 GΩ"
+    if a >= 1e6: return f"{ohms/1e6:.3f} MΩ"
+    if a >= 1e3: return f"{ohms/1e3:.3f} kΩ"
+    return f"{ohms:.3f} Ω"
+
+def eng_current(a: float) -> str:
+    if a != a: return "NaN"
+    A = abs(a)
+    if A < 1e-6: return f"{a*1e6:.3f} µA"
+    if A < 1e-3: return f"{a*1e3:.3f} mA"
+    return f"{a:.6f} A"
+
+def eng_voltage(v: float) -> str:
+    if v != v: return "NaN"
+    if abs(v) >= 1000: return f"{v/1000:.3f} kV"
+    return f"{v:.3f} V"
+
+def format_mmet(func: str, raw: str) -> str:
+    try:
+        val = float(raw)
+    except Exception:
+        return raw or ""
+    func = (func or "").strip().upper()
+    if "IR" in func: return eng_resistance(val)
+    if "AC" in func or "DC" in func:
+        if abs(val) < 10: return eng_current(val)
+        return eng_voltage(val)
+    return f"{val:.3f}"
+
+def parse_chan_response(s: str) -> List[int]:
+    if not s: return []
+    s = s.strip()
+    m = re.search(r'\(@\((.*?)\)\)', s)
+    if not m:
+        nums = re.findall(r'\d+', s)
+        return [int(x) for x in nums] if nums else []
+    body = m.group(1).strip()
+    if body == "" or body == "0":
+        return list(range(1, NUM_CH+1))
+    parts = [p.strip() for p in body.split(",") if p.strip()]
+    return [int(p) for p in parts if p.isdigit()]
+
+def split_mmet_values(s: str) -> List[str]:
+    if not s: return []
+    s = s.strip()
+    s = re.sub(r'^[\(\[]|[\)\]]$', '', s)
+    parts = re.split(r'[,\s]+', s)
+    return [p for p in parts if p != ""]
+
+def channels_to_scan_string(high_chs: List[int], low_chs: List[int], off_chs: List[int]) -> str:
+    # Build pattern for 1..NUM_CH, H/L/X where X means Off
+    res = []
+    for ch in range(1, NUM_CH+1):
+        if ch in high_chs:
+            res.append("H")
+        elif ch in low_chs:
+            res.append("L")
+        else:
+            res.append("X")
+    return "".join(res)
+
+def chanmap_response_to_scan(chan_map_raw: str, high_chs_ui: List[int], low_chs_ui: List[int]) -> str:
+    # Try parse chan_map_raw (like (@(1,3))) or fallback to UI selection
+    try:
+        ch_list = parse_chan_response(chan_map_raw)
+        if not ch_list:
+            # fallback - if instrument returned "0" or none, meaning all channels
+            # but we still need to know which are high vs low. If instrument doesn't supply, use UI.
+            return channels_to_scan_string(high_chs_ui, low_chs_ui, [])
+        # Instrument returned a list of active channels (not distinguishing H/L)
+        # We will assume those channels are High if they existed in high_chs_ui; Low if in low_chs_ui; else H
+        res = []
+        for ch in range(1, NUM_CH+1):
+            if ch in ch_list:
+                if ch in high_chs_ui:
+                    res.append("H")
+                elif ch in low_chs_ui:
+                    res.append("L")
+                else:
+                    res.append("H")
+            else:
+                res.append("X")
+        return "".join(res)
+    except Exception:
+        return channels_to_scan_string(high_chs_ui, low_chs_ui, [])
+
+# ---------------- Serial Client ----------------
+class SerialClient:
+    def __init__(self):
+        self.ser = None
+    def list_ports(self):
+        return list(serial.tools.list_ports.comports())
+    def connect(self, port: str, baudrate: int = 115200, timeout: float = 0.2) -> bool:
+        try:
+            pname = win_extended_port_name(port)
+            self.ser = serial.Serial(pname, baudrate=baudrate, timeout=timeout,
+                                     bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE, stopbits=serial.STOPBITS_ONE)
+            try:
+                self.ser.reset_input_buffer(); self.ser.reset_output_buffer()
+            except Exception:
+                pass
+            print(f"[INFO] Connected {pname}")
+            return True
+        except Exception as e:
+            print("[ERROR] connect:", e)
+            self.ser = None
+            return False
+    def disconnect(self):
+        try:
+            if self.ser and self.ser.is_open: self.ser.close()
+        except Exception:
+            pass
+        self.ser = None
+    def send(self, cmd: str):
+        if not (self.ser and self.ser.is_open): raise RuntimeError("Serial port not open")
+        payload = (cmd.strip() + "\r\n").encode()
+        self.ser.write(payload)
+        time.sleep(0.02)
+    def read(self, timeout: float = 0.25) -> str:
+        if not (self.ser and self.ser.is_open): return ""
+        old = self.ser.timeout
+        self.ser.timeout = timeout
+        try:
+            raw = self.ser.readline()
+            if not raw:
+                return ""
+            return raw.decode(errors="ignore").strip()
+        except Exception:
+            try:
+                data = self.ser.read(self.ser.in_waiting or 1)
+                return data.decode(errors="ignore").strip() if data else ""
+            except Exception:
+                return ""
+        finally:
+            self.ser.timeout = old
+
+# ---------------- GUI ----------------
+class MainWindow(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("GPT-9513 - Channel-aware GUI (complete)")
+        self.resize(1400, 820)
+        self.client = SerialClient()
+        self.sequence: List[Tuple[str, float, float, float, float, List[int], List[int]]] = []
+        self.auto_serial_counter = 1
+        self._build_ui()
+        self._ensure_csv()
+
+    def _build_ui(self):
+        main = QVBoxLayout(self)
+
+        # Port row
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("Port:"))
+        self.port_combo = QComboBox(); r1.addWidget(self.port_combo)
+        self.refresh_btn = QPushButton("Refresh"); self.refresh_btn.clicked.connect(self.refresh_ports); r1.addWidget(self.refresh_btn)
+        self.connect_btn = QPushButton("Connect"); self.connect_btn.clicked.connect(self.toggle_connect); r1.addWidget(self.connect_btn)
+        self.idn_label = QLabel(""); r1.addWidget(self.idn_label)
+        r1.addStretch()
+        main.addLayout(r1)
+
+        # Mode selection: Manual / Auto
+        r_mode = QHBoxLayout()
+        r_mode.addWidget(QLabel("Run Mode:"))
+        self.mode_run_group = QButtonGroup(self)
+        self.radio_manual = QRadioButton("Manual"); self.radio_auto = QRadioButton("Automatic")
+        self.radio_manual.setChecked(True)
+        self.mode_run_group.addButton(self.radio_manual); self.mode_run_group.addButton(self.radio_auto)
+        r_mode.addWidget(self.radio_manual); r_mode.addWidget(self.radio_auto)
+        r_mode.addStretch()
+        main.addLayout(r_mode)
+
+        # Step configuration row
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("Barcode/DUT:"))
+        self.barcode_input = QLineEdit(); r2.addWidget(self.barcode_input)
+        r2.addWidget(QLabel("Mode:"))
+        self.mode_sel = QComboBox(); self.mode_sel.addItems(["ACW", "DCW", "IR"]); r2.addWidget(self.mode_sel)
+        r2.addWidget(QLabel("Voltage:")); self.vol_edit = QLineEdit("5k"); r2.addWidget(self.vol_edit)
+        r2.addWidget(QLabel("Time(s):")); self.time_edit = QLineEdit("1.0"); r2.addWidget(self.time_edit)
+        r2.addWidget(QLabel("Hi Limit:")); self.hi_edit = QLineEdit("0"); r2.addWidget(self.hi_edit)
+        r2.addWidget(QLabel("Low Limit:")); self.low_edit = QLineEdit("0"); r2.addWidget(self.low_edit)
+        self.add_btn = QPushButton("Add Step"); self.add_btn.clicked.connect(self.add_step); r2.addWidget(self.add_btn)
+        self.clear_btn = QPushButton("Clear Steps"); self.clear_btn.clicked.connect(self.clear_steps); r2.addWidget(self.clear_btn)
+        main.addLayout(r2)
+
+        # Channel selection grid
+        ch_group = QGroupBox("Channel Select (set each channel: Off / High / Low)")
+        ch_layout = QGridLayout()
+        self.ch_selects = []
+        for ch in range(1, NUM_CH+1):
+            lbl = QLabel(f"CH{ch}")
+            cb = QComboBox(); cb.addItems(["Off", "High", "Low"])
+            cb.setCurrentIndex(0)
+            self.ch_selects.append(cb)
+            ch_layout.addWidget(lbl, 0, ch-1, alignment=Qt.AlignHCenter)
+            ch_layout.addWidget(cb, 1, ch-1)
+        ch_group.setLayout(ch_layout)
+        main.addWidget(ch_group)
+
+        # Sequence & control + progress area
+        r3 = QHBoxLayout()
+        self.seq_list = QListWidget(); r3.addWidget(self.seq_list, 2)
+        ctrl = QVBoxLayout()
+        self.start_btn = QPushButton("Start"); self.start_btn.clicked.connect(self.start_button_clicked); ctrl.addWidget(self.start_btn)
+        self.stop_btn = QPushButton("Stop (SAFE:STOP)"); self.stop_btn.clicked.connect(self.stop_test); ctrl.addWidget(self.stop_btn)
+        self.reset_btn = QPushButton("Reset After Abort"); self.reset_btn.clicked.connect(self.reset_after_abort); ctrl.addWidget(self.reset_btn)
+        self.progress_label = QLabel("Idle"); ctrl.addWidget(self.progress_label)
+        self.countdown_label = QLabel("") ; ctrl.addWidget(self.countdown_label)
+        self.progress_bar = QProgressBar(); self.progress_bar.setMinimum(0); self.progress_bar.setMaximum(100); ctrl.addWidget(self.progress_bar)
+        self.choose_csv_btn = QPushButton("Choose CSV Location"); self.choose_csv_btn.clicked.connect(self.choose_csv_file); ctrl.addWidget(self.choose_csv_btn)
+        self.open_csv_btn = QPushButton("Open CSV Folder"); self.open_csv_btn.clicked.connect(self.open_csv_folder); ctrl.addWidget(self.open_csv_btn)
+        ctrl.addStretch()
+        r3.addLayout(ctrl, 1)
+        main.addLayout(r3)
+
+        # Results area: Auto table + Manual table
+        # Auto table: 9 columns as requested
+        auto_cols = ["S/N", "Step#", "Mode", "Set Volt", "Hi Set", "Low Set", "Measured", "Status", "SCAN"]
+        self.auto_table = QTableWidget(0, len(auto_cols))
+        self.auto_table.setHorizontalHeaderLabels(auto_cols)
+        self.auto_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.auto_table.setVisible(False)
+        main.addWidget(QLabel("Auto Mode Results (shown when Automatic selected):"))
+        main.addWidget(self.auto_table, 2)
+
+        # Manual results table (existing)
+        cols = ["Date/Time", "Barcode", "Port", "Step#", "Status", "MODE", "Voltage", "Time(s)", "HiLimit", "LowLimit"]
+        for ch in range(1, NUM_CH+1):
+            cols.append(f"CH{ch}")
+        self.table = QTableWidget(0, len(cols))
+        self.table.setHorizontalHeaderLabels(cols)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        main.addWidget(QLabel("Manual Mode Results:"))
+        main.addWidget(self.table, 4)
+
+        # Show/hide logic for tables when switching modes
+        self.radio_auto.toggled.connect(self._update_result_table_visibility)
+        self.refresh_ports()
+
+    def _update_result_table_visibility(self, checked):
+        # When auto mode selected, show auto_table, hide manual table and vice versa
+        if checked:
+            self.auto_table.setVisible(True)
+            self.table.setVisible(False)
+        else:
+            self.auto_table.setVisible(False)
+            self.table.setVisible(True)
+
+    def _ensure_csv(self):
+        headers_manual = ["Date/Time", "Barcode", "Port", "Step#", "Status", "MODE", "Voltage", "Time(s)", "HiLimit", "LowLimit"] + [f"CH{ch}" for ch in range(1, NUM_CH+1)]
+        headers_auto = ["S/N", "Step#", "Mode", "Set Volt", "Hi Set", "Low Set", "Measured", "Status", "SCAN"]
+        try:
+            d = os.path.dirname(CSV_FILE)
+            if d and not os.path.isdir(d):
+                os.makedirs(d, exist_ok=True)
+            if not os.path.exists(CSV_FILE):
+                # write two header lines to differentiate
+                with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["-- MANUAL RESULTS HEADER --"] + headers_manual)
+                    writer.writerow(["-- AUTO RESULTS HEADER --"] + headers_auto)
+        except Exception as e:
+            print("CSV ensure error:", e)
+
+    def choose_csv_file(self):
+        global CSV_FILE
+        fn, _ = QFileDialog.getSaveFileName(self, "Choose CSV file", CSV_FILE, "CSV files (*.csv)")
+        if fn:
+            if not fn.lower().endswith(".csv"):
+                fn += ".csv"
+            CSV_FILE = fn
+            self._ensure_csv()
+            QMessageBox.information(self, "CSV", f"CSV will be saved to:\n{CSV_FILE}")
+
+    def open_csv_folder(self):
+        folder = os.path.dirname(CSV_FILE) or os.path.abspath(".")
+        try:
+            if platform.system().lower().startswith("win"):
+                os.startfile(folder)
+            elif platform.system().lower() == "darwin":
+                subprocess.call(["open", folder])
+            else:
+                subprocess.call(["xdg-open", folder])
+        except Exception:
+            QMessageBox.information(self, "CSV Folder", f"CSV saved in: {folder}")
+
+    def refresh_ports(self):
+        self.port_combo.clear()
+        for p in self.client.list_ports():
+            self.port_combo.addItem(f"{p.device} - {p.description}", p.device)
+
+    def toggle_connect(self):
+        if self.client.ser and self.client.ser.is_open:
+            self.client.disconnect()
+            self.connect_btn.setText("Connect")
+            self.idn_label.setText("Disconnected")
+            return
+        port = self.port_combo.currentData()
+        if not port:
+            QMessageBox.warning(self, "Port", "Select a COM port"); return
+        if not self.client.connect(port):
+            QMessageBox.critical(self, "Error", "Failed to open port"); return
+        self.connect_btn.setText("Disconnect")
+        try:
+            self.client.send("*IDN?"); idn = self.client.read(timeout=0.15)
+            self.idn_label.setText(idn or f"Connected {port}")
+        except Exception:
+            self.idn_label.setText(f"Connected {port}")
+
+    def add_step(self):
+        # Validate and append a manual step
+        try:
+            if self.radio_auto.isChecked():
+                QMessageBox.information(self, "Mode", "Add steps only in Manual mode.")
+                return
+
+            mode = self.mode_sel.currentText()
+            volts = parse_voltage_input(self.vol_edit.text())
+            # enforce voltage bounds
+            vmin, vmax = V_BOUNDS[mode]
+            if volts < vmin or volts > vmax:
+                raise ValueError(f"{mode} voltage must be between {vmin} and {vmax} V")
+            tsec = float(self.time_edit.text())
+            if tsec <= 0 or tsec > MAX_TEST_TIME:
+                raise ValueError(f"Time must be >0 and <= {MAX_TEST_TIME} s")
+            if mode in ("ACW", "DCW"):
+                hi = parse_current_input(self.hi_edit.text())
+                low = parse_current_input(self.low_edit.text())
+            else:
+                hi = parse_resistance_input(self.hi_edit.text())
+                low = parse_resistance_input(self.low_edit.text())
+        except Exception as e:
+            QMessageBox.warning(self, "Input", f"Invalid input: {e}")
+            return
+
+        high_chs = []
+        low_chs = []
+        for idx, cb in enumerate(self.ch_selects, start=1):
+            sel = cb.currentText()
+            if sel == "High": high_chs.append(idx)
+            elif sel == "Low": low_chs.append(idx)
+
+        self.sequence.append((mode, volts, tsec, hi, low, high_chs, low_chs))
+        hi_disp = eng_current(hi) if mode in ("ACW", "DCW") else eng_resistance(hi)
+        low_disp = eng_current(low) if mode in ("ACW", "DCW") else eng_resistance(low)
+        summary = f"{len(self.sequence)}. {mode} {eng_voltage(volts)} {tsec:.2f}s Hi:{hi_disp} Low:{low_disp} HighCH:{high_chs} LowCH:{low_chs}"
+        self.seq_list.addItem(summary)
+
+    def clear_steps(self):
+        self.sequence.clear(); self.seq_list.clear()
+
+    def stop_test(self):
+        try:
+            if self.client.ser and self.client.ser.is_open:
+                self.client.send("SAFE:STOP")
+                self.progress_label.setText("Sent SAFE:STOP")
+        except Exception as e:
+            print("stop_test:", e)
+
+    def reset_after_abort(self):
+        self.start_btn.setEnabled(True)
+        self.progress_label.setText("Reset: Ready")
+        self.progress_bar.setValue(0)
+        self.countdown_label.setText("")
+        QMessageBox.information(self, "Reset", "Controls re-enabled. You may re-run sequence.")
+
+    def handle_abort(self, row: int, chan_list: List[int], step_idx: int, reason_text: str = "ABORT"):
+        # Safe stop
+        try:
+            if self.client.ser and self.client.ser.is_open:
+                self.client.send("SAFE:STOP")
+        except Exception as e:
+            print("Error sending SAFE:STOP:", e)
+
+        # Mark channels in manual table if visible
+        try:
+            if not self.radio_auto.isChecked():
+                for ch in chan_list:
+                    if 10 + (ch-1) < self.table.columnCount():
+                        self.table.setItem(row, 10 + (ch-1), QTableWidgetItem(reason_text))
+                item = QTableWidgetItem(reason_text)
+                item.setBackground(QColor(255, 120, 120))
+                self.table.setItem(row, 4, item)
+        except Exception:
+            pass
+
+        # Save CSV row for what exists
+        try:
+            with open(CSV_FILE,"a",newline="",encoding="utf-8") as f:
+                writer = csv.writer(f)
+                if self.radio_auto.isChecked():
+                    # Save the auto row if present
+                    rvals = []
+                    for c in range(self.auto_table.columnCount()):
+                        it = self.auto_table.item(row,c)
+                        rvals.append(it.text() if it else "")
+                    writer.writerow(rvals)
+                else:
+                    rvals = []
+                    for c in range(self.table.columnCount()):
+                        it = self.table.item(row,c)
+                        rvals.append(it.text() if it else "")
+                    writer.writerow(rvals)
+        except Exception as e:
+            print("CSV write error on abort:", e)
+
+        self.start_btn.setEnabled(False)
+        self.progress_label.setText(f"ABORTED: {reason_text} on step {step_idx}. Press 'Reset After Abort' when safe.")
+        QMessageBox.critical(self, "ABORT Detected", f"{reason_text} detected on step {step_idx}. Outputs stopped for safety.")
+
+    def start_button_clicked(self):
+        # When starting, ensure the correct result table is visible
+        if self.radio_auto.isChecked():
+            # Auto mode start path
+            if not (self.client.ser and self.client.ser.is_open):
+                QMessageBox.critical(self, "Not connected", "Connect to instrument first"); return
+            barcode = self.barcode_input.text().strip()
+            if not barcode:
+                barcode, ok = QInputDialog.getText(self, "Barcode", "Enter barcode / DUT ID:")
+                if not ok or not barcode.strip():
+                    QMessageBox.warning(self, "Barcode", "Barcode required in auto mode"); return
+                self.barcode_input.setText(barcode.strip())
+
+            # reset auto serial counter and auto table for a fresh run
+            self.auto_serial_counter = 1
+            self.auto_table.setRowCount(0)
+            self.auto_table.setVisible(True)
+            self.table.setVisible(False)
+            # disable start while running
+            self.start_btn.setEnabled(False)
+            QApplication.processEvents()
+            self.run_sequence_auto()
+            return
+
+        # Manual mode start
+        if not self.sequence:
+            QMessageBox.warning(self, "Sequence", "Add at least one step"); self.start_btn.setEnabled(True); return
+        if not (self.client.ser and self.client.ser.is_open):
+            QMessageBox.critical(self, "Not connected", "Connect to instrument first"); self.start_btn.setEnabled(True); return
+
+        # ensure manual table visible
+        self.table.setVisible(True)
+        self.auto_table.setVisible(False)
+        self.start_btn.setEnabled(False)
+        self.run_sequence_manual()
+
+    def run_sequence_auto(self):
+        # Auto: we assume instrument has steps defined and will produce results per-step.
+        # We'll start SAFE:START and then iterate step numbers, waiting for each step to finish and saving immediately.
+        if not (self.client.ser and self.client.ser.is_open):
+            QMessageBox.critical(self, "Not connected", "Connect to instrument first"); self.start_btn.setEnabled(True); return
+
+        barcode = self.barcode_input.text().strip() or "UNKNOWN"
+        port = self.port_combo.currentData() or "N/A"
+
+        try:
+            # clear instrument errors and start
+            self.client.send("*CLS"); time.sleep(0.02)
+            self.client.send("SAFE:START")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to start AUTO test: {e}")
+            self.start_btn.setEnabled(True)
+            return
+
+        self.progress_label.setText("Auto run started")
+        QApplication.processEvents()
+
+        max_steps_to_poll = 64  # arbitrary upper bound for instrument steps
+        overall_start = time.time()
+        per_step_timeout = 300  # seconds per step poll timeout; adjust if instrument has long tests
+
+        for step_idx in range(1, max_steps_to_poll + 1):
+            step_start = time.time()
+            step_finished = False
+            judg_raw = ""
+            mmet_raw = ""
+            chan_map_raw = ""
+            func = ""
+            # Poll for this step result until timeout
+            while time.time() - step_start < per_step_timeout:
+                QApplication.processEvents()
+                try:
+                    # Try direct per-step query
+                    self.client.send(f"SAFE:RES:STEP{step_idx}:JUDG?")
+                    time.sleep(0.03)
+                    judg_raw = self.client.read(timeout=0.5) or ""
+                    if judg_raw and ("116" in judg_raw or "113" in judg_raw or "124" in judg_raw or "115" in judg_raw):
+                        step_finished = True
+                        break
+                    # Also check for generic all results returning this step
+                    self.client.send("[:SOURce]:SAFEty:RESult:ALL[:JUDGment]?")
+                    time.sleep(0.03)
+                    allr = self.client.read(timeout=0.5) or ""
+                    if allr and ("116" in allr or "113" in allr or "124" in allr):
+                        # can't reliably map which step but assume sequential; we'll treat as finished for current step
+                        judg_raw = allr
+                        step_finished = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.2)
+
+            if not step_finished:
+                # No more steps or timeout; assume sequence done
+                break
+
+            # read additional details for this step
+            try:
+                self.client.send(f"SAFE:STEP{step_idx}:CHAN?"); time.sleep(0.02)
+                chan_map_raw = self.client.read(timeout=0.2) or ""
+                self.client.send(f"SAFE:RES:STEP{step_idx}:MMET?"); time.sleep(0.02)
+                mmet_raw = self.client.read(timeout=0.2) or ""
+                self.client.send(f"SAFE:RES:STEP{step_idx}:JUDG?"); time.sleep(0.02)
+                judg_raw = self.client.read(timeout=0.2) or judg_raw
+                self.client.send(f"SAFE:STEP{step_idx}:MODE?"); time.sleep(0.02)
+                func = self.client.read(timeout=0.2) or ""
+                # Some instruments provide step set values via queries; attempt to fetch set level/limits if available
+                try:
+                    self.client.send(f"SAFE:STEP{step_idx}:LEV?"); time.sleep(0.02)
+                    levq = self.client.read(timeout=0.2) or ""
+                except:
+                    levq = ""
+            except Exception:
+                pass
+
+            # interpret judgment
+            judg = "N/A"
+            detected_short = False
+            try:
+                code = int(float(judg_raw.strip()))
+                judg = JUDG_CODES.get(code, f"CODE {code}")
+                if code == 124:
+                    detected_short = True
+            except:
+                if "124" in (judg_raw or ""):
+                    judg = "SHORT/VLOW (124)"
+                    detected_short = True
+                elif "116" in (judg_raw or ""):
+                    judg = "PASS"
+                elif "113" in (judg_raw or ""):
+                    judg = "FAIL"
+
+            # get channel selection from current UI (best guess) for H/L/Off
+            high_chs_ui = []
+            low_chs_ui = []
+            for idx_ch, cb in enumerate(self.ch_selects, start=1):
+                sel = cb.currentText()
+                if sel == "High": high_chs_ui.append(idx_ch)
+                elif sel == "Low": low_chs_ui.append(idx_ch)
+
+            scan_str = chanmap_response_to_scan(chan_map_raw, high_chs_ui, low_chs_ui)
+
+            # parse MMET values into one string (if multiple channels produce multiple values, join)
+            mmet_vals = split_mmet_values(mmet_raw)
+            measured_display = ""
+            if mmet_vals:
+                if len(mmet_vals) == 1:
+                    measured_display = format_mmet(func or "", mmet_vals[0])
+                else:
+                    measured_display = ";".join([format_mmet(func or "", v) for v in mmet_vals])
+
+            # For set values, try to query the instrument for step level/limits; fallback to blanks
+            set_volt = ""
+            hi_set = ""
+            low_set = ""
+            try:
+                # attempt mode-specific readbacks
+                self.client.send(f"SAFE:STEP{step_idx}:IR:LEV?"); time.sleep(0.02)
+                t = self.client.read(timeout=0.1) or ""
+                if t:
+                    set_volt = eng_voltage(float(t))
+                else:
+                    # try DC/AC
+                    self.client.send(f"SAFE:STEP{step_idx}:DC:LEV?"); time.sleep(0.02)
+                    t = self.client.read(timeout=0.1) or ""
+                    if t:
+                        set_volt = eng_voltage(float(t))
+                    else:
+                        self.client.send(f"SAFE:STEP{step_idx}:AC:LEV?"); time.sleep(0.02)
+                        t = self.client.read(timeout=0.1) or ""
+                        if t:
+                            set_volt = eng_voltage(float(t))
+            except Exception:
+                set_volt = ""
+
+            # hi/low: try queries
+            try:
+                self.client.send(f"SAFE:STEP{step_idx}:IR:LIM?"); time.sleep(0.02)
+                t = self.client.read(timeout=0.1) or ""
+                if t:
+                    hi_set = eng_resistance(float(t)) if "IR" in (func or "").upper() else eng_current(float(t))
+                else:
+                    self.client.send(f"SAFE:STEP{step_idx}:DC:LIM?"); time.sleep(0.02)
+                    t = self.client.read(timeout=0.1) or ""
+                    if t:
+                        hi_set = eng_current(float(t))
+                    else:
+                        self.client.send(f"SAFE:STEP{step_idx}:AC:LIM?"); time.sleep(0.02)
+                        t = self.client.read(timeout=0.1) or ""
+                        if t:
+                            hi_set = eng_current(float(t))
+            except Exception:
+                hi_set = ""
+            # low
+            try:
+                self.client.send(f"SAFE:STEP{step_idx}:IR:LIM:LOW?"); time.sleep(0.02)
+                t = self.client.read(timeout=0.1) or ""
+                if t:
+                    low_set = eng_resistance(float(t)) if "IR" in (func or "").upper() else eng_current(float(t))
+                else:
+                    self.client.send(f"SAFE:STEP{step_idx}:DC:LIM:LOW?"); time.sleep(0.02)
+                    t = self.client.read(timeout=0.1) or ""
+                    if t:
+                        low_set = eng_current(float(t))
+                    else:
+                        self.client.send(f"SAFE:STEP{step_idx}:AC:LIM:LOW?"); time.sleep(0.02)
+                        t = self.client.read(timeout=0.1) or ""
+                        if t:
+                            low_set = eng_current(float(t))
+            except Exception:
+                low_set = ""
+
+            # If set_volt still blank, fallback to show from UI: use currently selected voltage text (best-effort)
+            if not set_volt:
+                try:
+                    set_volt = self.vol_edit.text().strip()
+                except:
+                    set_volt = ""
+
+            # Add a row to auto_table now (immediate update)
+            row = self.auto_table.rowCount()
+            self.auto_table.insertRow(row)
+            sn_item = QTableWidgetItem(str(self.auto_serial_counter))
+            step_item = QTableWidgetItem(str(step_idx))
+            mode_item = QTableWidgetItem(func or "AUTO")
+            volt_item = QTableWidgetItem(set_volt)
+            hi_item = QTableWidgetItem(hi_set)
+            low_item = QTableWidgetItem(low_set)
+            meas_item = QTableWidgetItem(measured_display)
+            status_item = QTableWidgetItem(judg)
+            scan_item = QTableWidgetItem(scan_str)
+
+            # color status
+            if "FAIL" in judg or "CODE 113" in judg:
+                status_item.setBackground(QColor(255,190,190))
+            elif "PASS" in judg or "116" in judg:
+                status_item.setBackground(QColor(190,255,190))
+            elif "SHORT" in judg or "V LOW" in judg:
+                status_item.setBackground(QColor(255,120,120))
+
+            self.auto_table.setItem(row, 0, sn_item)
+            self.auto_table.setItem(row, 1, step_item)
+            self.auto_table.setItem(row, 2, mode_item)
+            self.auto_table.setItem(row, 3, volt_item)
+            self.auto_table.setItem(row, 4, hi_item)
+            self.auto_table.setItem(row, 5, low_item)
+            self.auto_table.setItem(row, 6, meas_item)
+            self.auto_table.setItem(row, 7, status_item)
+            self.auto_table.setItem(row, 8, scan_item)
+
+            QApplication.processEvents()
+
+            # Save auto row to CSV immediately
+            try:
+                with open(CSV_FILE,"a",newline="",encoding="utf-8") as f:
+                    writer = csv.writer(f)
+                    row_values = [self.auto_table.item(row, c).text() if self.auto_table.item(row, c) else "" for c in range(self.auto_table.columnCount())]
+                    writer.writerow(row_values)
+            except Exception as e:
+                print("CSV write error (auto):", e)
+
+            # If short was detected, stop further steps and notify user
+            if detected_short:
+                self.handle_abort(row, parse_chan_response(chan_map_raw) if chan_map_raw else list(range(1, NUM_CH+1)), step_idx, reason_text="SHORT/VLOW (124)")
+                return
+
+            # increment serial counter for next row
+            self.auto_serial_counter += 1
+
+            # quick pause to yield UI
+            time.sleep(0.05)
+
+        # End of polling steps
+        self.progress_label.setText("Auto run completed or no more steps")
+        self.start_btn.setEnabled(True)
+        QApplication.processEvents()
+
+    def run_sequence_manual(self):
+        if not self.sequence:
+            QMessageBox.warning(self, "Sequence", "Add at least one step"); self.start_btn.setEnabled(True); return
+        if not (self.client.ser and self.client.ser.is_open):
+            QMessageBox.critical(self, "Not connected", "Connect to instrument first"); self.start_btn.setEnabled(True); return
+
+        barcode = self.barcode_input.text().strip() or "UNKNOWN"
+        port = self.port_combo.currentData() or "N/A"
+
+        for idx, (mode, volts, tsec, hi, low, high_chs, low_chs) in enumerate(self.sequence, start=1):
+            # safety: enforce limits again
+            vmin, vmax = V_BOUNDS[mode]
+            if volts < vmin or volts > vmax:
+                QMessageBox.critical(self, "Voltage out of range", f"Step {idx} {mode} voltage {volts}V outside allowed range {vmin}-{vmax}V")
+                self.start_btn.setEnabled(True)
+                return
+            if tsec <= 0 or tsec > MAX_TEST_TIME:
+                QMessageBox.critical(self, "Time error", f"Step {idx} time invalid"); self.start_btn.setEnabled(True); return
+
+            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            row = self.table.rowCount(); self.table.insertRow(row)
+            base_cols = [timestamp, barcode, port, str(idx), "RUNNING", mode, eng_voltage(volts), f"{tsec:.3f}",
+                         (eng_current(hi) if mode in ("ACW","DCW") else eng_resistance(hi)),
+                         (eng_current(low) if mode in ("ACW","DCW") else eng_resistance(low))]
+            for c, v in enumerate(base_cols):
+                self.table.setItem(row, c, QTableWidgetItem(v))
+            for ch in range(NUM_CH):
+                self.table.setItem(row, 10 + ch, QTableWidgetItem(""))
+
+            scpi_mode = {"ACW": "AC", "DCW": "DC", "IR": "IR"}.get(mode, mode)
+            front_mode = False
+
+            try:
+                # Set level/time/limits using mode-specific commands
+                if scpi_mode == "AC":
+                    self.client.send(f"SAFE:STEP{idx}:AC:LEV {volts:.6g}")
+                    self.client.send(f"SAFE:STEP{idx}:AC:TIME {tsec:.3f}")
+                    self.client.send(f"SAFE:STEP{idx}:AC:LIM {hi:.9g}")
+                    self.client.send(f"SAFE:STEP{idx}:AC:LIM:LOW {low:.9g}")
+                elif scpi_mode == "DC":
+                    self.client.send(f"SAFE:STEP{idx}:DC:LEV {volts:.6g}")
+                    self.client.send(f"SAFE:STEP{idx}:DC:TIME {tsec:.3f}")
+                    self.client.send(f"SAFE:STEP{idx}:DC:LIM {hi:.9g}")
+                    self.client.send(f"SAFE:STEP{idx}:DC:LIM:LOW {low:.9g}")
+                elif scpi_mode == "IR":
+                    self.client.send(f"SAFE:STEP{idx}:IR:LEV {volts:.6g}")
+                    self.client.send(f"SAFE:STEP{idx}:IR:TIME {tsec:.3f}")
+                    self.client.send(f"SAFE:STEP{idx}:IR:LIM {hi:.9g}")
+                    self.client.send(f"SAFE:STEP{idx}:IR:LIM:LOW {low:.9g}")
+
+                # Channel selection commands
+                # We configure High channels via CHAN; Low channels separately where available
+                if len(high_chs) == NUM_CH:
+                    chan_high_cmd = f"SAFE:STEP{idx}:{scpi_mode}:CHAN (@(0))"
+                elif len(high_chs) > 0:
+                    chan_high_cmd = f"SAFE:STEP{idx}:{scpi_mode}:CHAN (@({','.join(map(str, high_chs))}))"
+                else:
+                    if not low_chs:
+                        front_mode = True
+                        chan_high_cmd = f"SAFE:STEP{idx}:{scpi_mode}:CHAN (@(1))"
+                    else:
+                        chan_high_cmd = f"SAFE:STEP{idx}:{scpi_mode}:CHAN (@(0))"
+
+                chan_low_cmd = None
+                if low_chs:
+                    # Some instruments use separate low channel command; keep robust
+                    chan_low_cmd = f"SAFE:STEP{idx}:{scpi_mode}:CHAN:LOW (@({','.join(map(str, low_chs))}))"
+
+                self.client.send(chan_high_cmd)
+                if chan_low_cmd:
+                    self.client.send(chan_low_cmd)
+                time.sleep(0.02)
+            except Exception as e:
+                QMessageBox.critical(self, "Error", f"Failed to configure step {idx}: {e}")
+                self.table.setItem(row,4,QTableWidgetItem("ERROR"))
+                continue
+
+            # Start step
+            self.progress_label.setText(f"Step {idx} -> Starting"); QApplication.processEvents()
+            try:
+                self.client.send("*CLS"); time.sleep(0.01)
+                self.client.send("SAFE:START")
+            except Exception as e:
+                QMessageBox.critical(self, "Error", f"Failed to start step {idx}: {e}")
+                self.table.setItem(row,4,QTableWidgetItem("ERROR"))
+                continue
+
+            # Wait loop with live countdown + progress bar; also watch for code 124 (SHORT / VLOW)
+            start_t = time.time()
+            max_wait = max(5, int(tsec + 15))
+            short_triggered = False
+            step_done = False
+
+            while time.time() - start_t < max_wait:
+                elapsed = time.time() - start_t
+                remaining = max(0, tsec - elapsed)
+                try:
+                    percent = int(min(100, max(0, (elapsed / max(1.0, tsec)) * 100)))
+                except:
+                    percent = 0
+                self.progress_bar.setValue(percent)
+                self.countdown_label.setText(f"Elapsed: {elapsed:.1f}s / Target: {tsec:.1f}s")
+                QApplication.processEvents()
+
+                # poll instrument messages
+                try:
+                    r = (self.client.read(timeout=0.5) or "").strip()
+                    if r:
+                        lowr = r.strip().lstrip('+')
+                        try:
+                            code_val = int(float(lowr))
+                            if code_val == 1:
+                                step_done = True
+                                break
+                            if code_val == 124:
+                                try:
+                                    self.client.send(f"SAFE:STEP{idx}:{scpi_mode}:CHAN?")
+                                    cm = self.client.read(timeout=0.2) or ""
+                                    chan_list = parse_chan_response(cm) if cm else (high_chs if high_chs else list(range(1, NUM_CH+1)))
+                                except:
+                                    chan_list = high_chs if high_chs else list(range(1, NUM_CH+1))
+                                self.handle_abort(row, chan_list, idx, reason_text="SHORT/VLOW (124)")
+                                short_triggered = True
+                                break
+                        except Exception:
+                            if "124" in lowr:
+                                try:
+                                    self.client.send(f"SAFE:STEP{idx}:{scpi_mode}:CHAN?")
+                                    cm = self.client.read(timeout=0.2) or ""
+                                    chan_list = parse_chan_response(cm) if cm else (high_chs if high_chs else list(range(1, NUM_CH+1)))
+                                except:
+                                    chan_list = high_chs if high_chs else list(range(1, NUM_CH+1))
+                                self.handle_abort(row, chan_list, idx, reason_text="SHORT/VLOW (124)")
+                                short_triggered = True
+                                break
+                    # otherwise keep waiting
+                except Exception:
+                    pass
+                time.sleep(0.05)
+
+            # reset progress visuals
+            self.progress_bar.setValue(100 if not short_triggered else 0)
+            self.countdown_label.setText("")
+
+            if short_triggered:
+                break
+
+            # fetch results after step end
+            func = ""
+            mmet_raw = ""
+            judg_raw = ""
+            chan_map_raw = ""
+            try:
+                self.client.send(f"SAFE:STEP{idx}:{scpi_mode}:CHAN?")
+                chan_map_raw = self.client.read(timeout=0.25) or ""
+                self.client.send(f"SAFE:RES:STEP{idx}:MMET?")
+                mmet_raw = self.client.read(timeout=0.25) or ""
+                self.client.send(f"SAFE:RES:STEP{idx}:JUDG?")
+                judg_raw = self.client.read(timeout=0.25) or ""
+                self.client.send(f"SAFE:STEP{idx}:MODE?")
+                func = self.client.read(timeout=0.25) or scpi_mode
+            except Exception as e:
+                print("read step error:", e)
+
+            # Interpret judgment code
+            judg = judg_raw or "N/A"
+            detected_short = False
+            try:
+                code = int(float(judg_raw))
+                judg = JUDG_CODES.get(code, f"CODE {code}")
+                if code == 124:
+                    detected_short = True
+            except:
+                if "124" in (judg_raw or ""):
+                    judg = "SHORT/VLOW (124)"
+                    detected_short = True
+
+            if detected_short:
+                try:
+                    chan_list = parse_chan_response(chan_map_raw) if chan_map_raw else (high_chs if high_chs else list(range(1, NUM_CH+1)))
+                except:
+                    chan_list = high_chs if high_chs else list(range(1, NUM_CH+1))
+                self.handle_abort(row, chan_list, idx, reason_text="SHORT/VLOW (124)")
+                break
+
+            # Map channel selection -> results
+            if front_mode:
+                chan_list = [1]
+            else:
+                chan_list = parse_chan_response(chan_map_raw) if chan_map_raw else (high_chs if high_chs else list(range(1, NUM_CH+1)))
+
+            mmet_vals = split_mmet_values(mmet_raw)
+            if len(mmet_vals) == 1 and len(chan_list) > 1:
+                mmet_vals = mmet_vals * len(chan_list)
+
+            ch_results = {ch: "" for ch in range(1, NUM_CH+1)}
+            raw_numeric = {}
+            for i, ch in enumerate(chan_list):
+                if i < len(mmet_vals):
+                    ch_results[ch] = format_mmet(func, mmet_vals[i])
+                    try:
+                        raw_numeric[ch] = float(mmet_vals[i])
+                    except:
+                        raw_numeric[ch] = None
+                else:
+                    ch_results[ch] = ""
+                    raw_numeric[ch] = None
+
+            # populate table columns
+            for ch in range(1, NUM_CH+1):
+                self.table.setItem(row, 10 + (ch-1), QTableWidgetItem(ch_results.get(ch, "")))
+
+            # Additional fail detection using hi/low
+            fail_reason = None
+            fail_code = None
+            for ch in chan_list:
+                val = raw_numeric.get(ch)
+                if val is None:
+                    continue
+                if val is not None:
+                    if val > hi:
+                        fail_reason = "HI SET"
+                        fail_code = 17
+                        break
+                    if val < low:
+                        fail_reason = "LO SET"
+                        fail_code = 18
+                        break
+
+            # Update judgment & status cell
+            if fail_reason:
+                item_judg = QTableWidgetItem(f"FAIL ({fail_code}) {fail_reason}")
+                item_judg.setBackground(QColor(255,120,120))
+                self.table.setItem(row, 4, item_judg)
+                for ch in chan_list:
+                    if raw_numeric.get(ch) is not None:
+                        if fail_code == 17:
+                            self.table.setItem(row, 10 + (ch-1), QTableWidgetItem(f"FAIL HI ({fail_code})"))
+                        else:
+                            self.table.setItem(row, 10 + (ch-1), QTableWidgetItem(f"FAIL LO ({fail_code})"))
+                try:
+                    if self.client.ser and self.client.ser.is_open:
+                        self.client.send("SAFE:STOP")
+                except:
+                    pass
+                # CSV save
+                try:
+                    with open(CSV_FILE,"a",newline="",encoding="utf-8") as f:
+                        writer = csv.writer(f)
+                        row_values = []
+                        for c in range(self.table.columnCount()):
+                            it = self.table.item(row,c)
+                            row_values.append(it.text() if it else "")
+                        writer.writerow(row_values)
+                except Exception as e:
+                    print("CSV write error on fail:", e)
+                self.start_btn.setEnabled(False)
+                self.progress_label.setText(f"ABORTED: Fail code {fail_code} on step {idx}")
+                QMessageBox.critical(self, "FAIL", f"Step {idx} FAIL: {fail_reason} (code {fail_code}). Outputs stopped.")
+                break
+
+            # otherwise use instrument judgement if available
+            item_judg = QTableWidgetItem(judg)
+            if "FAIL" in judg: item_judg.setBackground(QColor(255,190,190))
+            elif "PASS" in judg: item_judg.setBackground(QColor(190,255,190))
+            elif "SHORT" in judg: item_judg.setBackground(QColor(255,120,120))
+            self.table.setItem(row, 4, item_judg)
+
+            # Auto save CSV row
+            try:
+                with open(CSV_FILE,"a",newline="",encoding="utf-8") as f:
+                    writer = csv.writer(f)
+                    row_values = []
+                    for c in range(self.table.columnCount()):
+                        it = self.table.item(row,c)
+                        row_values.append(it.text() if it else "")
+                    writer.writerow(row_values)
+            except Exception as e:
+                print("CSV write error:", e)
+
+            self.progress_label.setText(f"Step {idx} done → {judg}"); QApplication.processEvents()
+            time.sleep(0.05)
+
+        # sequence done (or aborted)
+        if self.start_btn.isEnabled():
+            self.progress_label.setText("Sequence completed")
+
+# ---------------- Run ----------------
+def main():
+    app = QApplication(sys.argv)
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec_())
+
+if __name__=="__main__":
+    main()
